@@ -1,0 +1,24 @@
+# ===== STM32CubeIDE 빌드 결과물 =====
+Debug/
+Release/
+*.o
+*.d
+*.elf
+*.map
+*.list
+*.bin
+*.hex
+*.su
+*.cyclo
+
+# ===== IDE 개인 설정 / 워크스페이스 =====
+.metadata/
+.settings/
+*.launch
+RemoteSystemsTempFiles/
+
+# ===== OS / 기타 =====
+Thumbs.db
+.DS_Store
+*.bak
+*.tmp
