@@ -37,7 +37,6 @@
 #define LM75A_REG_TEMP  	0x00
 #define LM75A_REG_CONF  	0x01
 
-#define TARGET_TEMP_X100 	4000
 #define HYST_X100			50
 #define MAX_TEMP_X100		6000
 #define HEATER_ON_DUTY		800
@@ -78,13 +77,35 @@ const osThreadAttr_t HeaterTask_attributes = {
   .stack_size = 192 * 4,
   .priority = (osPriority_t) osPriorityAboveNormal,
 };
+/* Definitions for CanTxTask */
+osThreadId_t CanTxTaskHandle;
+const osThreadAttr_t CanTxTask_attributes = {
+  .name = "CanTxTask",
+  .stack_size = 256 * 4,
+  .priority = (osPriority_t) osPriorityNormal,
+};
+/* Definitions for CanRxTask */
+osThreadId_t CanRxTaskHandle;
+const osThreadAttr_t CanRxTask_attributes = {
+  .name = "CanRxTask",
+  .stack_size = 256 * 4,
+  .priority = (osPriority_t) osPriorityHigh,
+};
 /* Definitions for tempQueue */
 osMessageQueueId_t tempQueueHandle;
 const osMessageQueueAttr_t tempQueue_attributes = {
   .name = "tempQueue"
 };
+/* Definitions for canRxQueue */
+osMessageQueueId_t canRxQueueHandle;
+const osMessageQueueAttr_t canRxQueue_attributes = {
+  .name = "canRxQueue"
+};
 /* USER CODE BEGIN PV */
-
+//static uint16_t lm75_addr;
+volatile int16_t g_temp_x100	= 0;
+volatile uint8_t g_heater_on	= 0;
+volatile int16_t g_target_x100	= 4000;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -97,6 +118,8 @@ static void MX_TIM2_Init(void);
 void StartDefaultTask(void *argument);
 void StartTempTask(void *argument);
 void StartHeaterTask(void *argument);
+void StartCanTxTask(void *argument);
+void StartCanRxTask(void *argument);
 
 /* USER CODE BEGIN PFP */
 
@@ -137,15 +160,53 @@ static void Heater_SetDuty(uint16_t duty)
 
 static uint8_t Heater_Control(int16_t t, uint8_t on)
 {
+	int16_t target = g_target_x100;
+
 	if (t >= MAX_TEMP_X100)
 		on = 0;
-	else if (t < TARGET_TEMP_X100 - HYST_X100)
+	else if (t < target - HYST_X100)
 		on = 1;
-	else if (t > TARGET_TEMP_X100 - HYST_X100)
+	else if (t > target + HYST_X100)
 		on = 0;
 
 	Heater_SetDuty(on ? HEATER_ON_DUTY : 0);
 	return on;
+}
+
+static void CAN_Config(void)
+{
+	CAN_FilterTypeDef f = {0};
+	f.FilterBank			= 0;
+	f.FilterMode			= CAN_FILTERMODE_IDMASK;
+	f.FilterScale			= CAN_FILTERSCALE_32BIT;
+	f.FilterMaskIdHigh		= 0;
+	f.FilterMaskIdLow		= 0;
+	f.FilterFIFOAssignment	= CAN_RX_FIFO0;
+	f.FilterActivation		= ENABLE;
+
+	if (HAL_CAN_ConfigFilter(&hcan, &f) != HAL_OK)
+		printf("CAN filter fail: err=0x%08lX\r\n", HAL_CAN_GetError(&hcan));
+	if (HAL_CAN_Start(&hcan) != HAL_OK)
+		printf("CAN start fail: err=0x%08lX\r\n", HAL_CAN_GetError(&hcan));
+	if (HAL_CAN_ActivateNotification(&hcan, CAN_IT_RX_FIFO0_MSG_PENDING) != HAL_OK)
+		printf("CAN notify fail\r\n");
+
+	printf("CAN state=%d\r\n", HAL_CAN_GetState(&hcan));   // 2(LISTENING)이면 정상
+}
+
+static HAL_StatusTypeDef CAN_Send(uint32_t id, uint8_t *data, uint8_t len)
+{
+	CAN_TxHeaderTypeDef tx = {0};
+	uint32_t mailbox;
+
+	tx.StdId	= id;
+	tx.IDE		= CAN_ID_STD;
+	tx.RTR		= CAN_RTR_DATA;
+	tx.DLC		= len;
+
+	if (HAL_CAN_GetTxMailboxesFreeLevel(&hcan) == 0)
+		return HAL_BUSY;
+	return HAL_CAN_AddTxMessage(&hcan, &tx, data, &mailbox);
 }
 /* USER CODE END 0 */
 
@@ -185,6 +246,7 @@ int main(void)
   /* USER CODE BEGIN 2 */
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
   Heater_SetDuty(0);
+  CAN_Config();
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -206,6 +268,9 @@ int main(void)
   /* creation of tempQueue */
   tempQueueHandle = osMessageQueueNew (4, sizeof(int16_t), &tempQueue_attributes);
 
+  /* creation of canRxQueue */
+  canRxQueueHandle = osMessageQueueNew (8, sizeof(CanMsg_t), &canRxQueue_attributes);
+
   /* USER CODE BEGIN RTOS_QUEUES */
   /* add queues, ... */
   /* USER CODE END RTOS_QUEUES */
@@ -219,6 +284,12 @@ int main(void)
 
   /* creation of HeaterTask */
   HeaterTaskHandle = osThreadNew(StartHeaterTask, NULL, &HeaterTask_attributes);
+
+  /* creation of CanTxTask */
+  CanTxTaskHandle = osThreadNew(StartCanTxTask, NULL, &CanTxTask_attributes);
+
+  /* creation of CanRxTask */
+  CanRxTaskHandle = osThreadNew(StartCanRxTask, NULL, &CanRxTask_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
@@ -480,7 +551,12 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-
+void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
+{
+	CanMsg_t m;
+	if (HAL_CAN_GetRxMessage(hcan, CAN_RX_FIFO0, &m.hdr, m.data) == HAL_OK)
+		osMessageQueuePut(canRxQueueHandle, &m, 0, 0);
+}
 /* USER CODE END 4 */
 
 /* USER CODE BEGIN Header_StartDefaultTask */
@@ -551,9 +627,75 @@ void StartHeaterTask(void *argument)
 	  }
 
 	  on = Heater_Control(t, on);
+	  g_temp_x100 = t;
+	  g_heater_on = on;
 	  printf("T = %d.%02d C heater = %s\r\n", t / 100, abs(t % 100), on ? "ON" : "OFF");
   }
   /* USER CODE END StartHeaterTask */
+}
+
+/* USER CODE BEGIN Header_StartCanTxTask */
+/**
+* @brief Function implementing the CanTxTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartCanTxTask */
+void StartCanTxTask(void *argument)
+{
+  /* USER CODE BEGIN StartCanTxTask */
+	uint8_t d[4];
+	uint8_t alive = 0;
+	uint32_t tick = osKernelGetTickCount();
+  /* Infinite loop */
+  for(;;)
+  {
+	  int16_t t = g_temp_x100;
+	  d[0] = (uint8_t)(t & 0xFF);
+	  d[1] = (uint8_t)(t >> 8);
+	  d[2] = g_heater_on;
+	  d[3] = alive++;
+
+	  if (CAN_Send(0x100, d, 4) != HAL_OK)
+	  {
+		  uint32_t esr = hcan.Instance->ESR;
+		  printf("TX fail: LEC=%lu TEC=%lu REC=%lu\r\n",
+		         (esr >> 4) & 0x7,       // 마지막 에러 종류
+		         (esr >> 16) & 0xFF,     // 송신 에러 카운터
+		         (esr >> 24) & 0xFF);    // 수신 에러 카운터
+	  }
+
+	  tick += 500;
+	  osDelayUntil(tick);
+  }
+  /* USER CODE END StartCanTxTask */
+}
+
+/* USER CODE BEGIN Header_StartCanRxTask */
+/**
+* @brief Function implementing the CanRxTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartCanRxTask */
+void StartCanRxTask(void *argument)
+{
+  /* USER CODE BEGIN StartCanRxTask */
+	CanMsg_t m;
+  /* Infinite loop */
+  for(;;)
+  {
+	  if (osMessageQueueGet(canRxQueueHandle, &m, NULL, osWaitForever) != osOK)
+		  continue;
+
+	  if (m.hdr.StdId == 0x200 && m.hdr.DLC >= 2)
+	  {
+		  int16_t target = (int16_t)(m.data[0] | (m.data[1] << 8));
+		  g_target_x100 = target;
+		  printf("CMD target = %d.%02d C\r\n", target / 100, abs(target % 100));
+	  }
+  }
+  /* USER CODE END StartCanRxTask */
 }
 
 /**

@@ -36,7 +36,10 @@ extern "C" {
 
 /* Exported types ------------------------------------------------------------*/
 /* USER CODE BEGIN ET */
-
+typedef struct {
+    CAN_RxHeaderTypeDef hdr;
+    uint8_t data[8];
+} CanMsg_t;
 /* USER CODE END ET */
 
 /* Exported constants --------------------------------------------------------*/
