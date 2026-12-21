@@ -24,9 +24,12 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "FreeRTOS.h"
 #include "task.h"
 #include "queue.h"
+#include "lwip/api.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -35,12 +38,20 @@ typedef struct {
 	CAN_RxHeaderTypeDef hdr;
 	uint8_t data[8];
 } CanMsg_t;
+
+typedef struct
+{
+	char s[64];
+} TcpLine_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 #define CAN_RX_TASK_PRIO	26
 #define CAN_TX_TASK_PRIO	25
+
+#define TCP_PORT			5000
+#define TCP_SRV_TASK_PRIO	24
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -62,6 +73,8 @@ const osThreadAttr_t defaultTask_attributes = {
 };
 /* USER CODE BEGIN PV */
 static QueueHandle_t canRxQueue;
+static QueueHandle_t tcpTxQueue;
+static volatile int16_t g_target_x100 = 4000;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -76,6 +89,7 @@ static void CAN_Config(void);
 static HAL_StatusTypeDef CAN_Send(uint32_t id, uint8_t *data, uint8_t len);
 static void CanRxTask(void *arg);
 static void CanTxTask(void *arg);
+static void TcpServerTask(void *arg);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -140,6 +154,7 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_QUEUES */
   canRxQueue = xQueueCreate(8, sizeof(CanMsg_t));
+  tcpTxQueue = xQueueCreate(8, sizeof(TcpLine_t));
   /* USER CODE END RTOS_QUEUES */
 
   /* Create the thread(s) */
@@ -147,7 +162,7 @@ int main(void)
   defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
-  xTaskCreate(CanRxTask, "CanRx", 256, NULL, CAN_RX_TASK_PRIO, NULL);
+  xTaskCreate(CanRxTask, "CanRx", 384, NULL, CAN_RX_TASK_PRIO, NULL);
   xTaskCreate(CanTxTask, "CanTx", 256, NULL, CAN_TX_TASK_PRIO, NULL);
   /* USER CODE END RTOS_THREADS */
 
@@ -343,7 +358,7 @@ static void CAN_Config(void)
 	f.FilterScale			= CAN_FILTERSCALE_32BIT;
 	f.FilterMaskIdHigh		= 0;
 	f.FilterMaskIdLow		= 0;
-	f.FilterFIFOAssignment 	= 0;
+	f.FilterFIFOAssignment 	= CAN_RX_FIFO0;
 	f.FilterActivation		= ENABLE;
 	f.SlaveStartFilterBank	= 14;
 
@@ -372,12 +387,12 @@ static HAL_StatusTypeDef CAN_Send(uint32_t id, uint8_t *data, uint8_t len)
 	return HAL_CAN_AddTxMessage(&hcan1, &tx, data, &mailbox);
 }
 
-void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan1)
+void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
 {
 	CanMsg_t m;
 	BaseType_t woken = pdFALSE;
 
-	if (HAL_CAN_GetRxMessage(hcan1, CAN_RX_FIFO0, &m.hdr, m.data) == HAL_OK)
+	if (HAL_CAN_GetRxMessage(hcan, CAN_RX_FIFO0, &m.hdr, m.data) == HAL_OK)
 		xQueueSendFromISR(canRxQueue, &m, &woken);
 
 	portYIELD_FROM_ISR(woken);
@@ -389,12 +404,17 @@ static void CanRxTask(void *arg)
 
 	while(1)
 	{
-		if (xQueueReceive(canRxQueue, &m, portMAX_DELAY) == pdTRUE)
+		if (xQueueReceive(canRxQueue, &m, portMAX_DELAY) != pdTRUE)
+			continue;
+
+		if (m.hdr.StdId == 0x100 && m.hdr.DLC >= 4)
 		{
-			printf("RX ID=0x%03lX DLC=%lu :", m.hdr.StdId, m.hdr.DLC);
-			for (uint32_t i = 0; i < m.hdr.DLC; i++)
-                printf(" %02X", m.data[i]);
-            printf("\r\n");
+			int16_t t = (int16_t)(m.data[0] | (m.data[1] << 8));
+			TcpLine_t l;
+			snprintf(l.s, sizeof(l.s), "STAT T=%d.%02dC HEATER=%s ALIVE=%u\r\n",
+					t / 100, abs(t % 100), m.data[2] ? "ON" : "OFF", m.data[3]);
+			xQueueSend(tcpTxQueue, &l, 0);
+			printf("%s", l.s);
 		}
 	}
 }
@@ -402,25 +422,146 @@ static void CanRxTask(void *arg)
 static void CanTxTask(void *arg)
 {
 	uint8_t d[2];
-	uint8_t cnt = 0;
 	TickType_t last = xTaskGetTickCount();
 
 	while(1)
 	{
-		int16_t target = 2500;
+		int16_t target = g_target_x100;
 		d[0] = target & 0xFF;
 		d[1] = target >> 8;
 
 		if (CAN_Send(0x200, d, 2) != HAL_OK)
-		{
-			uint32_t esr = hcan1.Instance->ESR;
-			printf("TX fail: LEC=%lu TEC=%lu REC=%lu\r\n",
-			       (esr >> 4) & 0x7,       // 마지막 에러 종류
-			       (esr >> 16) & 0xFF,     // 송신 에러 카운터
-			       (esr >> 24) & 0xFF);    // 수신 에러 카운터
-		}
+			printf("TX fail\r\n");
 
 		vTaskDelayUntil(&last, pdMS_TO_TICKS(1000));
+	}
+}
+
+/*====== TCP ======*/
+static int parse_temp_x100(const char *s, int16_t *out)
+{
+	int ip = 0, fp = 0, fdig = 0;
+	if (*s < '0' || *s > '9') return 0;
+	while (*s >= '0' && *s <= '9') ip = ip * 10 + (*s++ - '0');
+	if (*s == '.')
+	{
+		s++;
+		while (*s >= '0' && *s <= '9' && fdig < 2)
+		{
+			fp = fp * 10 + (*s++ - '0');
+			fdig++;
+		}
+	}
+	if (fdig == 1) fp *= 10;
+	*out = (int16_t)(ip * 100 + fp);
+	return 1;
+}
+
+static void tcp_reply(struct netconn *c, const char *s)
+{
+	netconn_write(c, s, strlen(s), NETCONN_COPY);
+}
+
+static void handle_command(struct netconn *c, char *line)
+{
+	char msg[48];
+	int16_t v;
+
+	if (strncmp(line, "SET ", 4) == 0)
+	{
+		if (!parse_temp_x100(line + 4, &v))
+		{
+			tcp_reply(c, "ERR format\r\n");
+			return;
+		}
+
+		if (v > 6000)
+		{
+			tcp_reply(c, "ERR range 0~60\r\n");
+			return;
+		}
+
+		g_target_x100 = v;
+		snprintf(msg, sizeof(msg), "OK target=%d.%02dC\r\n", v / 100, v % 100);
+		tcp_reply(c, msg);
+		printf("%s", msg);
+	}
+	else
+	{
+		tcp_reply(c, "ERR unknown (ex: SET 35.5)\r\n");
+	}
+}
+
+static void TcpServerTask(void *arg)
+{
+	struct netconn *listener, *client;
+	struct netbuf *buf;
+	void *data;
+	u16_t len;
+	char line[32];
+	uint8_t idx;
+	TcpLine_t out;
+
+	listener = netconn_new(NETCONN_TCP);
+	netconn_bind(listener, IP_ADDR_ANY, TCP_PORT);
+	netconn_listen(listener);
+	printf("TCP server listening on %d\r\n", TCP_PORT);
+
+	while (1)
+	{
+		if (netconn_accept(listener, &client) != ERR_OK) continue;
+		printf("Client connected\r\n");
+		xQueueReset(tcpTxQueue);
+		netconn_set_recvtimeout(client, 50);
+		idx = 0;
+
+		while(1)
+		{
+			err_t err = netconn_recv(client, &buf);
+
+			if (err == ERR_OK)
+			{
+				do
+				{
+					netbuf_data(buf, &data, &len);
+					for (u16_t i = 0; i < len; i++)
+					{
+						char ch = ((char*)data)[i];
+						if (ch == '\r' || ch == '\n')
+						{
+							if (idx)
+							{
+								line[idx] = 0;
+								handle_command(client, line);
+								idx = 0;
+							}
+						}
+						else if (idx < sizeof(line) - 1)
+						{
+							line[idx++] = ch;
+						}
+					}
+				} while (netbuf_next(buf) >= 0);
+				netbuf_delete(buf);
+				if (idx)
+				{
+					line[idx] = 0;
+					handle_command(client, line);
+					idx = 0;
+				}
+			}
+			else if (err != ERR_TIMEOUT)
+			{
+				break;
+			}
+
+			while (xQueueReceive(tcpTxQueue, &out, 0) == pdTRUE)
+				tcp_reply(client, out.s);
+		}
+
+		printf("Client disconnected\r\n");
+		netconn_close(client);
+		netconn_delete(client);
 	}
 }
 /* USER CODE END 4 */
@@ -438,9 +579,22 @@ void StartDefaultTask(void *argument)
   MX_LWIP_Init();
   /* USER CODE BEGIN 5 */
   /* Infinite loop */
+  extern struct netif gnetif;
+  printf("IP: %s\r\n", ip4addr_ntoa(netif_ip4_addr(&gnetif)));
+
+  xTaskCreate(TcpServerTask, "TcpSrv", 512, NULL, TCP_SRV_TASK_PRIO, NULL);
+
+  uint8_t prev = 0xFF;
   for(;;)
   {
-    osDelay(1);
+	  uint8_t up = netif_is_link_up(&gnetif);
+	  if (up != prev)
+	  {
+		  printf("Link %s\r\n", up ? "UP" : "DOWN");
+		  prev = up;
+	  }
+
+	  osDelay(500);
   }
   /* USER CODE END 5 */
 }
